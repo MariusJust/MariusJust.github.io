@@ -1,8 +1,11 @@
 """Prices and standings for the Christmas stock picking competition (no web code here)."""
+import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
@@ -12,6 +15,7 @@ END = date(2026, 12, 23)    # final price = this day's close
 OFFICE = ZoneInfo("Europe/Copenhagen")  # time zone shown on the board
 FRESH = timedelta(minutes=20)  # newest 1-minute bar younger than this counts as live
 CACHE_SECONDS = 60             # Yahoo is asked at most this often, however many visitors
+SNAPSHOT = Path(__file__).with_name("christmas_snapshot.json")  # written by update_prices.py
 
 PICKS = [  # person, stock, ticker, currency, exchange time zone, fixed entry price or None
     # Fixed entry prices as given (6 of 7 equal the 30 Nov close on Yahoo)
@@ -29,12 +33,14 @@ def _short(exc):
     return f"{type(exc).__name__}: {str(exc)[:70]}"
 
 
-def fetch(ticker, tz_name, now=None):
+def fetch(ticker, tz_name, now=None, backup=True):
     """One plain Yahoo chart request first (light on rate limits); yfinance only as a backup."""
     now = now or datetime.now(timezone.utc)
     try:
         return _fetch_chart_api(ticker, tz_name, now)
     except Exception as first:
+        if not backup:
+            raise RuntimeError(f"chart api: {_short(first)}")
         try:
             return _fetch_yfinance(ticker, tz_name, now)
         except Exception as second:
@@ -116,7 +122,20 @@ def _fetch_yfinance(ticker, tz_name, now):
     return result
 
 
-def standings(previous=None, fetcher=fetch):
+def fetch_patiently(ticker, tz_name, attempts=3, pause=20):
+    """For the scheduled job: go slowly and retry after a pause when Yahoo says 'too many requests'."""
+    time.sleep(3)
+    for n in range(attempts):
+        last_try = n == attempts - 1
+        try:
+            return fetch(ticker, tz_name, backup=last_try)
+        except Exception:
+            if last_try:
+                raise
+            time.sleep(pause * (n + 1))
+
+
+def standings(previous=None, fetcher=fetch, workers=2):
     """Ranked rows. A ticker that fails keeps its previous values and is marked stale."""
     before = {row["person"]: row for row in previous or []}
 
@@ -129,7 +148,7 @@ def standings(previous=None, fetcher=fetch):
             return ticker, str(exc)[:200]
 
     tickers = {pick[2]: pick[4] for pick in PICKS}
-    with ThreadPoolExecutor(max_workers=2) as pool:  # few workers: be gentle with Yahoo
+    with ThreadPoolExecutor(max_workers=workers) as pool:  # few workers: be gentle with Yahoo
         quotes = dict(pool.map(get, tickers.items()))
 
     rows = []
@@ -179,11 +198,56 @@ def to_json(rows, updated):
             "final": updated.date() > END}
 
 
+_ROW_KEYS = ("rank", "person", "stock", "ticker", "currency", "fixed", "entry", "price",
+             "change", "when", "live", "stale", "error")
+
+
+def save_snapshot(rows, updated, path=SNAPSHOT):
+    """Write the standings to a file that the web page reads (atomic, so never half written)."""
+    data = {"updated": updated.isoformat(),
+            "rows": [dict({k: r.get(k) for k in _ROW_KEYS},
+                          closes={d.isoformat(): c for d, c in r.get("closes", {}).items()})
+                     for r in rows]}
+    tmp = Path(f"{path}.tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_snapshot(path=SNAPSHOT):
+    """(rows, updated) from the snapshot file, or None if there is no usable one."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        rows = [dict(r, closes={date.fromisoformat(d): c for d, c in r.pop("closes", {}).items()})
+                for r in data["rows"]]
+        return rows, datetime.fromisoformat(data["updated"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def refresh_snapshot(fetcher=fetch_patiently, path=SNAPSHOT):
+    """Fetch every price slowly, keep old values for tickers that fail, write the snapshot file."""
+    loaded = load_snapshot(path)
+    rows = standings(previous=loaded[0] if loaded else None, fetcher=fetcher, workers=1)
+    save_snapshot(rows, datetime.now(OFFICE), path)
+    return rows
+
+
 _cache = {"rows": [], "at": 0.0, "when": None}
 _lock = threading.Lock()
 
 
 def board():
+    """JSON for the page: the snapshot file if update_prices.py has written one, else live from Yahoo."""
+    loaded = load_snapshot()
+    if loaded:
+        rows, updated = loaded
+        if datetime.now(OFFICE) - updated > FRESH:  # a price from hours ago is not a live price
+            rows = [dict(r, live=False) for r in rows]
+        return to_json(rows, updated.astimezone(OFFICE))
+    return live_board()
+
+
+def live_board():
     """Cached JSON for all visitors. While one request refreshes, others get the old data."""
     def snapshot():
         return to_json(_cache["rows"], _cache["when"]) if _cache["rows"] else None
