@@ -47,12 +47,12 @@ def fetch(ticker, tz_name, now=None, backup=True):
             raise RuntimeError(f"chart api: {_short(first)} | yfinance: {_short(second)}")
 
 
-def _fetch_chart_api(ticker, tz_name, now):
+def _fetch_chart_api(ticker, tz_name, now, hosts=("query1", "query2")):
     """Same result as _fetch_yfinance from one plain HTTPS request (honours proxy settings)."""
     import requests  # imported here so a missing package can only affect this fallback
 
     resp = None
-    for host in ("query1", "query2"):  # the second host has its own rate limit
+    for host in hosts:  # the second host has its own rate limit
         time.sleep(0.25)  # never fire requests in a burst
         resp = requests.get(
             f"https://{host}.finance.yahoo.com/v8/finance/chart/{ticker}",
@@ -122,17 +122,49 @@ def _fetch_yfinance(ticker, tz_name, now):
     return result
 
 
-def fetch_patiently(ticker, tz_name, attempts=3, pause=20):
-    """For the scheduled job: go slowly and retry after a pause when Yahoo says 'too many requests'."""
-    time.sleep(3)
-    for n in range(attempts):
-        last_try = n == attempts - 1
-        try:
-            return fetch(ticker, tz_name, backup=last_try)
-        except Exception:
-            if last_try:
-                raise
-            time.sleep(pause * (n + 1))
+KEY_FILE = Path(__file__).with_name("alphavantage.key")  # free key from alphavantage.co (not in git)
+
+
+def _alphavantage_key():
+    key = os.environ.get("ALPHAVANTAGE_KEY", "")
+    if not key and KEY_FILE.exists():
+        key = KEY_FILE.read_text(encoding="utf-8").strip()
+    return key
+
+
+def _fetch_alphavantage(ticker, key):
+    """Daily bars from Alpha Vantage: one request per ticker (free key: 25 a day, 5 a minute)."""
+    import requests
+
+    resp = requests.get("https://www.alphavantage.co/query", timeout=30,
+                        params={"function": "TIME_SERIES_DAILY", "symbol": ticker,
+                                "outputsize": "compact", "apikey": key})
+    resp.raise_for_status()
+    data = resp.json()
+    series = data.get("Time Series (Daily)")
+    if not series:  # the reason (rate limit, bad key, unknown symbol) is in one of these fields
+        raise ValueError(str(data.get("Note") or data.get("Information") or data.get("Error Message")
+                             or "no data")[:120])
+    opens, closes = {}, {}
+    for day, bar in series.items():
+        d = date.fromisoformat(day)
+        if FIXED_START <= d <= END:
+            opens[d], closes[d] = float(bar["1. open"]), float(bar["4. close"])
+    if not closes:
+        raise ValueError("no daily prices returned")
+    last_day = max(closes)
+    return {"open": opens.get(START), "price": closes[last_day],
+            "when": f"last, {last_day.day} {last_day:%b}", "live": False, "closes": closes}
+
+
+def fetch_daily(ticker, tz_name):
+    """For the once-a-day job, as few Yahoo requests as possible.
+    US tickers go to Alpha Vantage when there is a key; the rest (Oslo) get one Yahoo request."""
+    key = _alphavantage_key()
+    if key and "." not in ticker:
+        time.sleep(13)  # free key allows 5 requests a minute
+        return _fetch_alphavantage(ticker, key)
+    return _fetch_chart_api(ticker, tz_name, datetime.now(timezone.utc), hosts=("query1",))
 
 
 def standings(previous=None, fetcher=fetch, workers=2):
@@ -217,17 +249,31 @@ def load_snapshot(path=SNAPSHOT):
     """(rows, updated) from the snapshot file, or None if there is no usable one."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        rows = [dict(r, closes={date.fromisoformat(d): c for d, c in r.pop("closes", {}).items()})
+        rows = [dict({k: v for k, v in r.items() if v is not None and k != "closes"},  # no empty fields
+                     closes={date.fromisoformat(d): c for d, c in (r.get("closes") or {}).items()})
                 for r in data["rows"]]
         return rows, datetime.fromisoformat(data["updated"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def refresh_snapshot(fetcher=fetch_patiently, path=SNAPSHOT):
-    """Fetch every price slowly, keep old values for tickers that fail, write the snapshot file."""
+def refresh_snapshot(fetcher=fetch_daily, path=SNAPSHOT, manual=None):
+    """Fetch every price once, keep old values for tickers that fail, write the snapshot file.
+    manual = {ticker: price} uses a price typed in by hand instead of fetching that ticker."""
     loaded = load_snapshot(path)
-    rows = standings(previous=loaded[0] if loaded else None, fetcher=fetcher, workers=1)
+    old_closes = {r["ticker"]: r.get("closes", {}) for r in loaded[0]} if loaded else {}
+    manual = manual or {}
+
+    def pick(ticker, tz_name):
+        if ticker in manual:
+            today = datetime.now(ZoneInfo(tz_name)).date()
+            closes = dict(old_closes.get(ticker, {}))
+            closes[today] = manual[ticker]
+            return {"open": None, "price": manual[ticker], "when": f"manual, {today.day} {today:%b}",
+                    "live": False, "closes": closes}
+        return fetcher(ticker, tz_name)
+
+    rows = standings(previous=loaded[0] if loaded else None, fetcher=pick, workers=1)
     save_snapshot(rows, datetime.now(OFFICE), path)
     return rows
 

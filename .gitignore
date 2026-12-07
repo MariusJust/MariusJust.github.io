@@ -8,3 +8,4 @@ static/slides/**/media.bak/
 # Written by the PythonAnywhere scheduled job, never committed
 christmas_snapshot.json
 christmas_snapshot.json.tmp
+alphavantage.key
