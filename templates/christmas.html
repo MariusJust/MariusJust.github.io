@@ -90,12 +90,12 @@ function render(d) {
   for (const r of d.rows) {
     if (r.change === null || r.change === undefined) {
       rows += "<tr><td>-</td><td>" + esc(r.person) + "</td><td class='n'>-</td><td>" + esc(r.stock) + " (" + esc(r.ticker) +
-        ")</td><td class='n'>-</td><td class='n'>-</td><td>" + esc(r.currency) + "</td><td>no data</td></tr>";
+        ")</td><td class='n'>-</td><td class='n'>-</td><td>" + esc(r.currency) + "</td><td style='white-space:normal;max-width:34rem;color:#ff4d5e'>no data" + (r.error ? ": " + esc(r.error) : "") + "</td></tr>";
       continue;
     }
     const t = tone(r.change), w = Math.abs(r.change) / biggest * 100;
     const tint = t === "down" ? "rgba(255,77,94,.3)" : "rgba(0,255,136,.26)";
-    const status = r.stale ? "stale, " + r.when : (r.live ? "LIVE " : "") + r.when;
+    const status = r.stale ? "stale, " + r.when + (r.error ? " (" + r.error.slice(0, 60) + ")" : "") : (r.live ? "LIVE " : "") + r.when;
     const was = previous[r.person];
     const flash = was !== undefined && was !== r.price ? ' class="flash-' + (r.price > was ? "up" : "down") + '"' : "";
     previous[r.person] = r.price;

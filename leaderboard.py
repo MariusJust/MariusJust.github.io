@@ -26,9 +26,60 @@ PICKS = [  # person, stock, ticker, currency, exchange time zone, fixed entry pr
 ]
 
 
+def _short(exc):
+    return f"{type(exc).__name__}: {str(exc)[:70]}"
+
+
 def fetch(ticker, tz_name, now=None):
-    """Opening price on START, latest price and daily closes since FIXED_START for one ticker."""
+    """Try yfinance; if that fails (it can on some hosts) ask Yahoo's chart API directly."""
     now = now or datetime.now(timezone.utc)
+    try:
+        return _fetch_yfinance(ticker, tz_name, now)
+    except Exception as first:
+        try:
+            return _fetch_chart_api(ticker, tz_name, now)
+        except Exception as second:
+            raise RuntimeError(f"yfinance: {_short(first)} | chart api: {_short(second)}")
+
+
+def _fetch_chart_api(ticker, tz_name, now):
+    """Same result as _fetch_yfinance from one plain HTTPS request (honours proxy settings)."""
+    import requests  # imported here so a missing package can only affect this fallback
+
+    resp = requests.get(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
+        params={"range": "3mo", "interval": "1d"},
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    result = resp.json()["chart"]["result"][0]
+    meta = result["meta"]
+    tz = ZoneInfo(meta.get("exchangeTimezoneName") or tz_name)
+    quote = result["indicators"]["quote"][0]
+
+    opens, closes = {}, {}
+    for stamp, o, c in zip(result["timestamp"], quote["open"], quote["close"]):
+        day = datetime.fromtimestamp(stamp, tz).date()
+        if o is not None and c is not None and FIXED_START <= day <= END:
+            opens[day], closes[day] = float(o), float(c)
+    if START not in opens:
+        raise ValueError(f"no opening price for {START}")
+
+    last_day = max(closes)
+    out = {"open": opens[START], "price": closes[last_day],
+           "when": f"last, {last_day.day} {last_day:%b}", "live": False, "closes": closes}
+    moment_ts, price = meta.get("regularMarketTime"), meta.get("regularMarketPrice")
+    if moment_ts and price and now.astimezone(tz).date() <= END:
+        moment = datetime.fromtimestamp(moment_ts, timezone.utc)
+        if now - moment <= FRESH:
+            closes[moment.astimezone(tz).date()] = float(price)
+            out.update(price=float(price), live=True, when=moment.astimezone(OFFICE).strftime("%H:%M"))
+    return out
+
+
+def _fetch_yfinance(ticker, tz_name, now):
+    """Opening price on START, latest price and daily closes since FIXED_START for one ticker."""
     today = now.astimezone(ZoneInfo(tz_name)).date()
     stock = yf.Ticker(ticker)
 
@@ -68,7 +119,7 @@ def standings(previous=None, fetcher=fetch):
             return ticker, fetcher(ticker, tz_name)
         except Exception as exc:  # keep the board up if one ticker fails
             print(f"{ticker}: {exc}", flush=True)
-            return ticker, None
+            return ticker, str(exc)[:200]
 
     tickers = {pick[2]: pick[4] for pick in PICKS}
     with ThreadPoolExecutor(max_workers=4) as pool:  # few workers: be gentle with Yahoo
@@ -79,13 +130,13 @@ def standings(previous=None, fetcher=fetch):
         row = {"person": person, "stock": stock, "ticker": ticker, "currency": currency,
                "fixed": fixed is not None}
         quote = quotes[ticker]
-        if quote is None:
-            row = dict(before.get(person, row), live=False, stale=True)
+        if isinstance(quote, str):  # fetching failed: keep the last values, remember why
+            row = dict(before.get(person, row), live=False, stale=True, error=quote)
         else:
             since = FIXED_START if fixed is not None else START - timedelta(days=1)
             row.update(entry=fixed if fixed is not None else quote["open"],
                        price=quote["price"], when=quote["when"], live=quote["live"],
-                       closes={d: c for d, c in quote["closes"].items() if d > since}, stale=False)
+                       closes={d: c for d, c in quote["closes"].items() if d > since}, stale=False, error=None)
             row["change"] = (row["price"] / row["entry"] - 1) * 100
         rows.append(row)
 
@@ -107,7 +158,7 @@ def to_json(rows, updated):
     out = []
     for r in rows:
         item = {k: r.get(k) for k in ("rank", "person", "stock", "ticker", "currency",
-                                      "entry", "price", "change", "when", "live", "stale", "fixed")}
+                                      "entry", "price", "change", "when", "live", "stale", "fixed", "error")}
         item["series"] = [
             {"day": d.isoformat(), "label": f"{d.day} {d:%b}",
              "change": round((c / r["entry"] - 1) * 100, 2)}
