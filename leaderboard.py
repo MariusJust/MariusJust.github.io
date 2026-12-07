@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-import yfinance as yf
 
 START = date(2026, 12, 3)   # entry price = this day's opening price, unless a fixed one is given
 FIXED_START = date(2026, 11, 30)  # picks with a fixed entry price count moves after this day
@@ -31,27 +30,33 @@ def _short(exc):
 
 
 def fetch(ticker, tz_name, now=None):
-    """Try yfinance; if that fails (it can on some hosts) ask Yahoo's chart API directly."""
+    """One plain Yahoo chart request first (light on rate limits); yfinance only as a backup."""
     now = now or datetime.now(timezone.utc)
     try:
-        return _fetch_yfinance(ticker, tz_name, now)
+        return _fetch_chart_api(ticker, tz_name, now)
     except Exception as first:
         try:
-            return _fetch_chart_api(ticker, tz_name, now)
+            return _fetch_yfinance(ticker, tz_name, now)
         except Exception as second:
-            raise RuntimeError(f"yfinance: {_short(first)} | chart api: {_short(second)}")
+            raise RuntimeError(f"chart api: {_short(first)} | yfinance: {_short(second)}")
 
 
 def _fetch_chart_api(ticker, tz_name, now):
     """Same result as _fetch_yfinance from one plain HTTPS request (honours proxy settings)."""
     import requests  # imported here so a missing package can only affect this fallback
 
-    resp = requests.get(
-        f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
-        params={"range": "3mo", "interval": "1d"},
-        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"},
-        timeout=15,
-    )
+    resp = None
+    for host in ("query1", "query2"):  # the second host has its own rate limit
+        time.sleep(0.25)  # never fire requests in a burst
+        resp = requests.get(
+            f"https://{host}.finance.yahoo.com/v8/finance/chart/{ticker}",
+            params={"range": "3mo", "interval": "1d"},
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36"},
+            timeout=15,
+        )
+        if resp.status_code not in (429, 403) and resp.status_code < 500:
+            break
+        time.sleep(1.5)
     resp.raise_for_status()
     result = resp.json()["chart"]["result"][0]
     meta = result["meta"]
@@ -63,11 +68,11 @@ def _fetch_chart_api(ticker, tz_name, now):
         day = datetime.fromtimestamp(stamp, tz).date()
         if o is not None and c is not None and FIXED_START <= day <= END:
             opens[day], closes[day] = float(o), float(c)
-    if START not in opens:
-        raise ValueError(f"no opening price for {START}")
+    if not closes:
+        raise ValueError("no daily prices returned")
 
     last_day = max(closes)
-    out = {"open": opens[START], "price": closes[last_day],
+    out = {"open": opens.get(START), "price": closes[last_day],
            "when": f"last, {last_day.day} {last_day:%b}", "live": False, "closes": closes}
     moment_ts, price = meta.get("regularMarketTime"), meta.get("regularMarketPrice")
     if moment_ts and price and now.astimezone(tz).date() <= END:
@@ -80,6 +85,8 @@ def _fetch_chart_api(ticker, tz_name, now):
 
 def _fetch_yfinance(ticker, tz_name, now):
     """Opening price on START, latest price and daily closes since FIXED_START for one ticker."""
+    import yfinance as yf  # only the backup path needs it
+
     today = now.astimezone(ZoneInfo(tz_name)).date()
     stock = yf.Ticker(ticker)
 
@@ -122,7 +129,7 @@ def standings(previous=None, fetcher=fetch):
             return ticker, str(exc)[:200]
 
     tickers = {pick[2]: pick[4] for pick in PICKS}
-    with ThreadPoolExecutor(max_workers=4) as pool:  # few workers: be gentle with Yahoo
+    with ThreadPoolExecutor(max_workers=2) as pool:  # few workers: be gentle with Yahoo
         quotes = dict(pool.map(get, tickers.items()))
 
     rows = []
@@ -130,6 +137,8 @@ def standings(previous=None, fetcher=fetch):
         row = {"person": person, "stock": stock, "ticker": ticker, "currency": currency,
                "fixed": fixed is not None}
         quote = quotes[ticker]
+        if isinstance(quote, dict) and fixed is None and quote["open"] is None:
+            quote = f"no opening price for {START}"
         if isinstance(quote, str):  # fetching failed: keep the last values, remember why
             row = dict(before.get(person, row), live=False, stale=True, error=quote)
         else:
