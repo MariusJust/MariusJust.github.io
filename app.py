@@ -11,6 +11,17 @@ def index():
     
     return render_template("index.html")
 
+@app.route('/christmas')
+def christmas():
+    return render_template("christmas.html")
+
+@app.route('/christmas/data')
+def christmas_data():
+    # Imported here so a Yahoo/yfinance problem can never stop the rest of the site from loading.
+    from flask import jsonify
+    import leaderboard
+    return jsonify(leaderboard.board())
+
 @app.route('/neuralnet')
 def neuralnet():
     return render_template("NeuralNet.html")

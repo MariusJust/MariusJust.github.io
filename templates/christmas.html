@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Christmas Stock Picking 2026</title>
+<style>
+html,body{margin:0;background:#05080d;color:#e6edf3}
+.xm{font-family:ui-monospace,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;max-width:1200px;margin:0 auto;padding:0 1rem 2rem}
+.tape{overflow:hidden;white-space:nowrap;background:#000;border-top:2px solid #ffb000;border-bottom:2px solid #ffb000;padding:.6rem 0;margin:1rem 0}
+.reel{display:inline-block;animation:scroll 40s linear infinite}
+@keyframes scroll{to{transform:translateX(-50%)}}
+.tick{display:inline-block;margin-right:3rem;font-weight:700}
+.tick i{font-style:normal;color:#ffb000;margin-right:.6rem}
+.title{color:#ffb000;text-transform:uppercase;letter-spacing:.1em;text-shadow:0 0 16px rgba(255,176,0,.6);font-size:2.2rem;font-weight:800;margin:1rem 0 .5rem}
+.badge{border:1px solid #8b9bb0;color:#8b9bb0;padding:.2rem .7rem;margin-right:1rem}
+.badge.on{color:#00ff88;border-color:#00ff88;animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+.podium{display:flex;flex-wrap:wrap;gap:1rem;margin:1.2rem 0}
+.pod{flex:1 1 220px;background:#0c1420;border:1px solid #24364b;border-top:5px solid;padding:1rem}
+.p1{border-top-color:#ffd24a;box-shadow:0 0 24px -6px #ffd24a}.p2{border-top-color:#c9d4e0}.p3{border-top-color:#e08a4a}
+.big{font-size:2.4rem;font-weight:800}
+.scroll{overflow-x:auto}
+.board{border-collapse:collapse;width:100%;font-size:.92rem}
+.board th,.board td{text-align:left;padding:.5rem .55rem;border:0;border-bottom:1px solid #1d2a3a;white-space:nowrap}
+.board th{color:#ffb000;text-transform:uppercase;font-size:.8rem}
+.board .n{text-align:right}.board .chg{font-weight:800;min-width:8rem}
+.up{color:#00ff88;text-shadow:0 0 8px rgba(0,255,136,.5)}.down{color:#ff4d5e;text-shadow:0 0 8px rgba(255,77,94,.5)}
+.flash-up{animation:fu 2s ease-out}.flash-down{animation:fd 2s ease-out}
+@keyframes fu{from{background:#00ff8866}}@keyframes fd{from{background:#ff4d5e66}}
+h2{color:#ffb000;text-transform:uppercase;letter-spacing:.1em;font-size:1.1rem;margin:2rem 0 .5rem}
+#chart svg{display:block;width:100%}
+#chart text{fill:#b6c4d6;font-size:11px;font-family:inherit}
+.legend{display:flex;flex-wrap:wrap;gap:.4rem 1.2rem;font-size:.85rem;margin-top:.5rem}
+.legend span{cursor:pointer;user-select:none}.legend span.off{opacity:.35}
+.legend span::before{content:"";display:inline-block;width:1.1rem;height:.6rem;margin-right:.4rem;background:var(--c);vertical-align:0}
+.legend span.d::before{background:repeating-linear-gradient(90deg,var(--c) 0 4px,transparent 4px 7px)}
+.note{color:#8b9bb0;font-size:.8rem}
+#error{color:#ff4d5e;display:none}
+@media (prefers-reduced-motion:reduce){.reel,.badge.on,.flash-up,.flash-down{animation:none}}
+</style>
+</head>
+<body>
+<div class="xm">
+  <div class="tape"><div class="reel" id="reel"></div></div>
+  <div class="title">Christmas Stock Picking 2026</div>
+  <p id="status">Loading prices from Yahoo Finance...</p>
+  <p id="error">Could not reach the server. Showing the last prices received. Retrying...</p>
+  <div class="podium" id="podium"></div>
+  <div class="scroll"><table class="board" id="board"></table></div>
+  <h2>The race so far <span class="note">(click a name to highlight it)</span></h2>
+  <div id="chart"></div>
+  <div class="legend" id="legend"></div>
+  <p class="note">Entry is the fixed entry price given for each pick. Change is measured in each stock's own trading currency (Kitron in NOK, the rest in USD), without dividends. Prices from Yahoo Finance and may be delayed.</p>
+</div>
+<script>
+const COLORS = ["#00e5ff","#ffb000","#ff4fd8","#00ff88","#8c7bff","#ff4d5e","#f5f749","#ffffff","#4f9dff","#ff8c42"];  // lines after the 10th repeat these, dashed
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pct = (v) => (v > 0 ? "+" : "") + v.toFixed(2) + "%";
+const tone = (v) => { const s = Math.round(v * 100) / 100; return s > 0 ? "up" : s < 0 ? "down" : ""; };
+const previous = {};
+let last = null;
+let focus = null;  // person highlighted by clicking the legend
+
+function render(d) {
+  last = d;
+  const scored = d.rows.filter((r) => r.change !== null && r.change !== undefined);
+  const biggest = Math.max(1e-9, ...scored.map((r) => Math.abs(r.change)));
+  const live = d.rows.some((r) => r.live);
+  const badge = d.final ? '<span class="badge">FINAL RESULT</span>'
+    : live ? '<span class="badge on">&#9679; MARKET LIVE</span>' : '<span class="badge">MARKETS CLOSED</span>';
+  $("status").innerHTML = badge + "Last fetched " + esc(d.updated) + ". Change since each pick's entry price; final at the close on " +
+    esc(d.end) + ".";
+
+  const offset = -((Date.now() / 1000) % 40);
+  $("reel").style.animationDelay = offset.toFixed(2) + "s";
+  const tape = scored.map((r) => {
+    const t = tone(r.change), arrow = t === "up" ? "&#9650;" : t === "down" ? "&#9660;" : "&#9632;";
+    return '<span class="tick"><i>' + esc(r.ticker) + '</i><span class="' + t + '">' + r.price.toFixed(3) + " " + arrow + " " + pct(r.change) + "</span></span>";
+  }).join("");
+  $("reel").innerHTML = tape + tape;
+
+  $("podium").innerHTML = scored.slice(0, 3).map((r) =>
+    '<div class="pod p' + Math.min(r.rank, 3) + '"><small>#' + r.rank + "</small><div>" + esc(r.person) +
+    '</div><div class="big ' + tone(r.change) + '">' + pct(r.change) + "</div><small>" + esc(r.stock) + "</small></div>").join("");
+
+  let rows = "<tr><th>#</th><th>Person</th><th class='n'>Change</th><th>Stock</th><th class='n'>Entry</th><th class='n'>Price</th><th>Currency</th><th>Status</th></tr>";
+  for (const r of d.rows) {
+    if (r.change === null || r.change === undefined) {
+      rows += "<tr><td>-</td><td>" + esc(r.person) + "</td><td class='n'>-</td><td>" + esc(r.stock) + " (" + esc(r.ticker) +
+        ")</td><td class='n'>-</td><td class='n'>-</td><td>" + esc(r.currency) + "</td><td>no data</td></tr>";
+      continue;
+    }
+    const t = tone(r.change), w = Math.abs(r.change) / biggest * 100;
+    const tint = t === "down" ? "rgba(255,77,94,.3)" : "rgba(0,255,136,.26)";
+    const status = r.stale ? "stale, " + r.when : (r.live ? "LIVE " : "") + r.when;
+    const was = previous[r.person];
+    const flash = was !== undefined && was !== r.price ? ' class="flash-' + (r.price > was ? "up" : "down") + '"' : "";
+    previous[r.person] = r.price;
+    rows += "<tr" + flash + "><td>" + r.rank + "</td><td>" + esc(r.person) + "</td><td class='n chg " + t +
+      "' style='background:linear-gradient(to left," + tint + " " + w.toFixed(0) + "%,transparent " + w.toFixed(0) + "%)'>" + pct(r.change) +
+      "</td><td>" + esc(r.stock) + " (" + esc(r.ticker) + ")</td><td class='n'>" + r.entry.toFixed(3) +
+      "</td><td class='n'>" + r.price.toFixed(3) + "</td><td>" + esc(r.currency) + "</td><td>" + esc(status) + "</td></tr>";
+  }
+  $("board").innerHTML = rows;
+  chart(scored);
+}
+
+function chart(scored) {
+  const el = $("chart");
+  const days = [...new Set(scored.flatMap((r) => r.series.map((p) => p.day)))].sort();
+  if (!scored.length || !days.length) { el.innerHTML = ""; $("legend").innerHTML = ""; return; }
+  const label = {};
+  scored.forEach((r) => r.series.forEach((p) => { label[p.day] = p.label; }));
+  const xs = ["start", ...days];
+  const W = Math.max(300, el.clientWidth), H = 380, m = {l: 48, r: 18, t: 12, b: 28};
+  const vals = scored.flatMap((r) => r.series.map((p) => p.change)).concat([0]);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const step = [1, 2, 5, 10, 20, 50].find((s) => (hi - lo) / s <= 7) || 100;
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+  const x = (i) => m.l + (xs.length === 1 ? 0 : i * (W - m.l - m.r) / (xs.length - 1));
+  const y = (v) => m.t + (hi - v) / (hi - lo) * (H - m.t - m.b);
+  let svg = '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Percent change since entry for each person">';
+  for (let v = lo; v <= hi + 1e-9; v += step) {
+    svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="' + (v === 0 ? "#44566b" : "#1d2a3a") + '"/>' +
+      '<text x="' + (m.l - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + v + "%</text>";
+  }
+  const every = Math.ceil(xs.length / Math.max(2, Math.floor((W - m.l - m.r) / 60)));
+  xs.forEach((d, i) => { if (i % every === 0) svg += '<text x="' + x(i) + '" y="' + (H - 8) + '" text-anchor="middle">' + (d === "start" ? "Start" : esc(label[d])) + "</text>"; });
+  const order = scored.slice().sort((a, b) => a.person.localeCompare(b.person));
+  order.forEach((r, k) => {
+    const c = COLORS[k % COLORS.length];
+    const pts = [[0, 0, "Start"], ...r.series.map((p) => [xs.indexOf(p.day), p.change, p.label])];
+    const dim = focus && focus !== r.person;
+    svg += '<g opacity="' + (dim ? 0.1 : 1) + '"><polyline fill="none" stroke="' + c + '" stroke-width="2.5"' + (k >= COLORS.length ? ' stroke-dasharray="7 4"' : "") + ' points="' + pts.map((p) => x(p[0]) + "," + y(p[1])).join(" ") + '"/>';
+    pts.forEach((p) => { svg += '<circle cx="' + x(p[0]) + '" cy="' + y(p[1]) + '" r="3.5" fill="' + c + '"><title>' + esc(r.person) + ", " + esc(p[2]) + ": " + pct(p[1]) + "</title></circle>"; });
+    svg += "</g>";
+  });
+  el.innerHTML = svg + "</svg>";
+  $("legend").innerHTML = order.map((r, k) => '<span data-p="' + esc(r.person) + '" class="' + (k >= COLORS.length ? "d " : "") + (focus && focus !== r.person ? "off" : "") +
+    '" style="--c:' + COLORS[k % COLORS.length] + '">' + esc(r.person) + "</span>").join("");
+}
+
+async function load() {
+  try {
+    const res = await fetch("{{ url_for('christmas_data') }}", {cache: "no-store"});
+    if (!res.ok) throw new Error(res.status);
+    render(await res.json());
+    $("error").style.display = "none";
+  } catch (e) {
+    $("error").style.display = "block";
+  }
+}
+let timer;
+const refresh = () => { clearInterval(timer); timer = setInterval(load, 60000); };
+$("legend").addEventListener("click", (e) => {
+  const p = e.target.closest("span") && e.target.closest("span").dataset.p;
+  if (!p || !last) return;
+  focus = focus === p ? null : p;
+  chart(last.rows.filter((r) => r.change !== null && r.change !== undefined));
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+window.addEventListener("resize", () => { if (last) chart(last.rows.filter((r) => r.change !== null && r.change !== undefined)); });
+load(); refresh();
+</script>
+</body>
+</html>
