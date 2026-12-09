@@ -1,6 +1,7 @@
 """Prices and standings for the Christmas stock picking competition (no web code here)."""
 import json
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,11 @@ PICKS = [  # person, stock, ticker, currency, exchange time zone, fixed entry pr
     ("Mikeela", "Kitron", "KIT.OL", "NOK", "Europe/Oslo", 89.90),
     ("Nanna", "Snowflake", "SNOW", "USD", "America/New_York", 291.21),
 ]
+
+
+def _clean(text):
+    """Never show an API key on the public page (Alpha Vantage repeats it in some messages)."""
+    return re.sub(r"(API key as )\S+", r"\1***", str(text) if text is not None else text)
 
 
 def _short(exc):
@@ -143,8 +149,10 @@ def _fetch_alphavantage(ticker, key):
     data = resp.json()
     series = data.get("Time Series (Daily)")
     if not series:  # the reason (rate limit, bad key, unknown symbol) is in one of these fields
-        raise ValueError(str(data.get("Note") or data.get("Information") or data.get("Error Message")
-                             or "no data")[:120])
+        why = str(data.get("Note") or data.get("Information") or data.get("Error Message") or "no data")
+        if "per day" in why or "rate limit" in why.lower():
+            raise ValueError("Alpha Vantage daily limit (25 requests) used up, it resets every day")
+        raise ValueError(_clean(why)[:120])
     opens, closes = {}, {}
     for day, bar in series.items():
         d = date.fromisoformat(day)
@@ -219,6 +227,8 @@ def to_json(rows, updated):
     for r in rows:
         item = {k: r.get(k) for k in ("rank", "person", "stock", "ticker", "currency",
                                       "entry", "price", "change", "when", "live", "stale", "fixed", "error")}
+        if item["error"]:
+            item["error"] = _clean(item["error"])
         item["series"] = [
             {"day": d.isoformat(), "label": f"{d.day} {d:%b}",
              "change": round((c / r["entry"] - 1) * 100, 2)}
@@ -257,14 +267,25 @@ def load_snapshot(path=SNAPSHOT):
         return None
 
 
-def refresh_snapshot(fetcher=fetch_daily, path=SNAPSHOT, manual=None):
+SKIP_IF_YOUNGER = timedelta(hours=3)  # a run soon after a good one does not spend requests again
+
+
+def refresh_snapshot(fetcher=fetch_daily, path=SNAPSHOT, manual=None, force=False):
     """Fetch every price once, keep old values for tickers that fail, write the snapshot file.
-    manual = {ticker: price} uses a price typed in by hand instead of fetching that ticker."""
+    manual = {ticker: price} uses a price typed in by hand instead of fetching that ticker.
+    Tickers fetched successfully less than 3 hours ago are reused unless force is set."""
     loaded = load_snapshot(path)
     old_closes = {r["ticker"]: r.get("closes", {}) for r in loaded[0]} if loaded else {}
+    recent = {}
+    if loaded and not force and datetime.now(OFFICE) - loaded[1] < SKIP_IF_YOUNGER:
+        recent = {r["ticker"]: r for r in loaded[0] if not r.get("stale") and "change" in r}
     manual = manual or {}
 
     def pick(ticker, tz_name):
+        if ticker in recent and ticker not in manual:
+            r = recent[ticker]
+            return {"open": r.get("entry"), "price": r["price"], "when": r.get("when", ""),
+                    "live": False, "closes": r["closes"]}
         if ticker in manual:
             today = datetime.now(ZoneInfo(tz_name)).date()
             closes = dict(old_closes.get(ticker, {}))
